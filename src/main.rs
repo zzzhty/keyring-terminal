@@ -1,0 +1,173 @@
+//! Unlock the existing GNOME login collection on the user's session bus.
+use gio::{
+    glib::{self, Variant, translate::*, variant::ObjectPath},
+    prelude::*,
+};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    io::{self, IsTerminal},
+    process::{Command, ExitCode, Stdio},
+    ptr,
+};
+use zeroize::Zeroizing;
+
+const LOGIN: &str = "/org/freedesktop/secrets/collection/login";
+const SERVICE: &str = "org.freedesktop.secrets";
+const INTERNAL: &str = "org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface";
+const OPEN_SESSION: u32 = 2;
+
+// SecretService is a GDBusProxy subclass. libsecret owns session negotiation
+// and encoding. Only this small set of libsecret calls needs native bindings.
+type Proxy = gio::ffi::GDBusProxy;
+#[link(name = "libsecret-1.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn secret_service_get_sync(
+        flags: u32,
+        cancel: *mut gio::ffi::GCancellable,
+        error: *mut *mut glib::ffi::GError,
+    ) -> *mut Proxy;
+    fn secret_service_get_session_algorithms(service: *mut Proxy) -> *const c_char;
+    fn secret_value_new(data: *const c_char, len: isize, mime: *const c_char) -> *mut c_void;
+    fn secret_value_unref(value: *mut c_void);
+    fn secret_service_encode_dbus_secret(
+        service: *mut Proxy,
+        value: *mut c_void,
+    ) -> *mut glib::ffi::GVariant;
+}
+
+fn encrypted_password(service: &gio::DBusProxy) -> Result<Variant, &'static str> {
+    let proxy = service.to_glib_none().0;
+    // The algorithm string is borrowed from the live proxy.
+    let alg = unsafe { secret_service_get_session_algorithms(proxy) };
+    if alg.is_null() || unsafe { CStr::from_ptr(alg) } != c"dh-ietf1024-sha256-aes128-cbc-pkcs7" {
+        return Err("未建立加密的密钥环会话。");
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err("请在交互终端运行 unlock。");
+    }
+    let output = Command::new("/usr/bin/systemd-ask-password")
+        .args(["-n", "--echo=no", "请输入 login 密钥环密码"])
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|_| "无法启动 systemd-ask-password。")?;
+    let password = Zeroizing::new(output.stdout);
+    if !output.status.success() || password.is_empty() {
+        return Err("已取消。");
+    }
+    // secret_value_new copies the given byte slice. Drop the private pipe
+    // buffer immediately, then release the SecretValue once encoded.
+    unsafe {
+        let value = secret_value_new(
+            password.as_ptr().cast(),
+            password.len() as isize,
+            c"text/plain".as_ptr(),
+        );
+        drop(password);
+        if value.is_null() {
+            return Err("无法创建密钥对象。");
+        }
+        let payload = secret_service_encode_dbus_secret(proxy, value);
+        secret_value_unref(value);
+        if payload.is_null() {
+            return Err("密钥加密失败。");
+        }
+        Ok(from_glib_none(payload))
+    }
+}
+
+fn run() -> Result<(), &'static str> {
+    if std::env::args_os().len() != 1 {
+        return Err("请直接运行 unlock，按提示输入密码。");
+    }
+    // Refuse core dumps before asking for any input.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err("不能禁用进程转储。");
+    }
+    let raw = unsafe { secret_service_get_sync(OPEN_SESSION, ptr::null_mut(), ptr::null_mut()) };
+    if raw.is_null() {
+        return Err("无法连接用户密钥环服务。");
+    }
+    // get_sync returns an owned reference.
+    let service: gio::DBusProxy = unsafe { from_glib_full(raw) };
+    let bus = service.connection();
+    let owner = service.name_owner().ok_or("密钥环服务不可用。")?;
+    let call = |dest: &str, path: &str, iface: &str, method: &str, params: Variant| {
+        bus.call_sync(
+            Some(dest),
+            path,
+            iface,
+            method,
+            Some(&params),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            6000,
+            gio::Cancellable::NONE,
+        )
+    };
+    let dbus = |method, name: &str| {
+        call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            method,
+            (name,).to_variant(),
+        )
+    };
+    let (pid,) = dbus("GetConnectionUnixProcessID", &owner)
+        .ok()
+        .and_then(|v| v.get::<(u32,)>())
+        .ok_or("无法确认密钥环服务进程。")?;
+    let exe =
+        std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| "无法确认密钥环程序路径。")?;
+    if exe != std::path::Path::new("/usr/bin/gnome-keyring-daemon") {
+        return Err("当前服务不是 GNOME Keyring。");
+    }
+    let locked = || {
+        call(
+            &owner,
+            LOGIN,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            ("org.freedesktop.Secret.Collection", "Locked").to_variant(),
+        )
+        .ok()
+        .and_then(|v| v.get::<(Variant,)>())
+        .and_then(|(v,)| v.get::<bool>())
+        .ok_or("无法读取 login 密钥环状态。")
+    };
+    if locked()? {
+        let payload = encrypted_password(&service)?;
+        let login = ObjectPath::try_from(LOGIN).unwrap().to_variant();
+        // Pin the call to the validated owner. This GNOME-specific method
+        // unlocks in place, without starting a replacement daemon or GUI.
+        call(
+            &owner,
+            "/org/freedesktop/secrets",
+            INTERNAL,
+            "UnlockWithMasterPassword",
+            Variant::tuple_from_iter([login, payload]),
+        )
+        .map_err(|_| "解锁请求失败，请检查密钥环密码和 GNOME 服务。")?;
+        if locked()?
+            || dbus("GetNameOwner", SERVICE)
+                .ok()
+                .and_then(|v| v.get::<(String,)>())
+                .is_none_or(|(current,)| current != owner.as_str())
+        {
+            return Err("未能确认原服务已解锁。");
+        }
+    }
+    println!("login 密钥环已解锁。");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("unlock: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
