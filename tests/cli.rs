@@ -28,6 +28,10 @@ fn unsupported_arguments_fail_before_connecting() {
         let output = invoke(args);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8(output.stderr).unwrap().contains("unlock --help"));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("unlock --help")
+        );
     }
 }
