@@ -77,9 +77,6 @@ fn encrypted_password(service: &gio::DBusProxy) -> Result<Variant, &'static str>
 }
 
 fn run() -> Result<(), &'static str> {
-    if std::env::args_os().len() != 1 {
-        return Err("请直接运行 unlock，按提示输入密码。");
-    }
     // Refuse core dumps before asking for any input.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err("不能禁用进程转储。");
@@ -163,6 +160,21 @@ fn run() -> Result<(), &'static str> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        if (arg == "-h" || arg == "--help") && args.next().is_none() {
+            println!("解锁当前用户的 GNOME login 密钥环。");
+            println!();
+            println!("用法: unlock [选项]");
+            println!();
+            println!("  -h, --help  显示此帮助并退出");
+            println!();
+            println!("直接运行 unlock，按提示输入密码（不回显）；已解锁时仅确认状态。");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("unlock: 不支持的参数。使用 unlock --help 查看用法。");
+        return ExitCode::FAILURE;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {

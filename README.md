@@ -1,6 +1,6 @@
 # keyring-terminal
 
-在 Linux 的 SSH 或本地终端中，运行 `unlock` 就能解锁当前用户的 GNOME 登录密钥环。输入密码时终端不回显。解锁后，重新执行刚才失败的命令。已经解锁时，`unlock` 只确认状态。
+在 Linux 的 SSH 或本地终端中，运行 `unlock` 就能解锁当前用户的 GNOME 登录密钥环。输入密码时终端不回显。解锁后，重新执行刚才失败的命令。已经解锁时，`unlock` 只确认状态。使用 `unlock -h` 或 `unlock --help` 查看帮助，不连接密钥环或要求密码。
 
 [终端启动脚本](remind.sh)在交互式 Bash 和 Zsh 中检查锁定状态。[提醒服务](keyring-reminder.service)在程序请求解锁时向发起请求的终端发送提示。同一终端的两种提醒共享 60 秒冷却时间。其他终端独立计时。
 
