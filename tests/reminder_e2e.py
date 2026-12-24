@@ -47,11 +47,17 @@ def fake_service():
     """Only expose the attributes and calls the reminder needs."""
     conn = bus()
     locked = True
+    lock_mode = "normal"
+    lock_calls = 0
+    prompt_calls = 0
     xml = """<node>
       <interface name="org.freedesktop.Secret.Collection">
         <property name="Locked" type="b" access="read"/>
       </interface>
       <interface name="org.freedesktop.Secret.Service">
+        <method name="Lock"><arg type="ao" direction="in"/>
+          <arg type="ao" direction="out"/><arg type="o" direction="out"/>
+        </method>
         <method name="Unlock"><arg type="ao" direction="in"/>
           <arg type="ao" direction="out"/><arg type="o" direction="out"/>
         </method>
@@ -61,18 +67,39 @@ def fake_service():
       </interface>
       <interface name="test.Keyring">
         <method name="SetLocked"><arg type="b" direction="in"/></method>
+        <method name="SetLockMode"><arg type="s" direction="in"/></method>
+        <method name="LockCalls"><arg type="u" direction="out"/><arg type="u" direction="out"/></method>
       </interface>
     </node>"""
     interfaces = Gio.DBusNodeInfo.new_for_xml(xml).interfaces
 
     def method(_conn, _sender, _path, _iface, name, params, invocation):
-        nonlocal locked
+        nonlocal locked, lock_mode, lock_calls, prompt_calls
         if name == "SetLocked":
             locked = params.unpack()[0]
             invocation.return_value(None)
+        elif name == "SetLockMode":
+            lock_mode = params.unpack()[0]
+            invocation.return_value(None)
+        elif name == "LockCalls":
+            invocation.return_value(GLib.Variant("(uu)", (lock_calls, prompt_calls)))
+        elif name == "Lock":
+            lock_calls += 1
+            if params.unpack()[0] != [LOGIN]:
+                invocation.return_dbus_error("test.InvalidTarget", "only login is allowed")
+            elif lock_mode == "prompt":
+                invocation.return_value(GLib.Variant("(aoo)", ([], PROMPT)))
+            elif lock_mode == "no-change":
+                invocation.return_value(GLib.Variant("(aoo)", ([], "/")))
+            elif lock_mode == "error":
+                invocation.return_dbus_error("test.LockFailed", "synthetic failure")
+            else:
+                locked = True
+                invocation.return_value(GLib.Variant("(aoo)", ([LOGIN], "/")))
         elif name == "Unlock":
             invocation.return_value(GLib.Variant("(aoo)", ([], PROMPT)))
         elif name == "Prompt":
+            prompt_calls += 1
             invocation.return_value(None)
 
     def get_prop(_conn, _sender, _path, _iface, name):
@@ -148,6 +175,53 @@ def run_pty(script, env):
         os.close(master)
 
 
+def check_status_and_lock(env):
+    def invoke(flag, text, success=True):
+        result = subprocess.run([str(REPO / "target/release/unlock"), flag],
+                                env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == (0 if success else 1), result
+        assert text in (result.stdout if success else result.stderr), result
+        assert (not result.stderr if success else not result.stdout), result
+
+    conn = bus()
+
+    def control(method, params=None):
+        return call(conn, ROOT, "test.Keyring", method, params)
+
+    def calls():
+        locks, prompts = control("LockCalls").unpack()
+        assert prompts == 0, "status and lock must never display a prompt"
+        return locks
+
+    def set_locked(value):
+        control("SetLocked", GLib.Variant("(b)", (value,)))
+
+    invoke("--status", "已锁定")
+    invoke("--lock", "已锁定")
+    assert calls() == 0, "already locked must not request Lock"
+    set_locked(False)
+    invoke("--status", "已解锁")
+    assert calls() == 0, "status must not request Lock"
+    invoke("--lock", "已锁定")
+    invoke("--status", "已锁定")
+    invoke("--lock", "已锁定")
+    assert calls() == 1
+    print("PASS status reads both states; lock targets login and is idempotent")
+
+    for mode, error in (("prompt", "需要交互提示"),
+                        ("no-change", "未能确认"),
+                        ("error", "锁定请求失败")):
+        set_locked(False)
+        control("SetLockMode", GLib.Variant("(s)", (mode,)))
+        invoke("--lock", error, success=False)
+        invoke("--status", "已解锁")
+    assert calls() == 4
+    control("SetLockMode", GLib.Variant("(s)", ("normal",)))
+    set_locked(True)
+    print("PASS lock refuses prompts, unchanged state and service errors")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="keyring-e2e-") as directory:
         home = Path(directory)
@@ -187,6 +261,7 @@ def main():
             service = subprocess.Popen([sys.executable, str(HERE), "--fake-service"],
                                        env=env, stdout=subprocess.PIPE, text=True)
             wait_line(service, "READY")
+            check_status_and_lock(env)
             listener = subprocess.Popen([str(share / "keyring-reminder"), "--listen"],
                                         env=env, stdout=subprocess.PIPE, text=True)
             wait_line(listener, "Ready for Secret Service unlock requests")
@@ -220,6 +295,13 @@ def main():
             print("PASS non-PTY client is ignored")
             service.terminate()
             service.wait(timeout=5)
+            for flag in ("--status", "--lock"):
+                result = subprocess.run([str(REPO / "target/release/unlock"), flag],
+                                        env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=15)
+                assert result.returncode == 1 and not result.stdout, result
+                assert "密钥环服务不可用" in result.stderr, result
+            print("PASS status and lock fail safely without an existing service")
             output = run_pty(hook, env)
             assert output.count(UNKNOWN) == 1 and STARTUP not in output, output
             print("PASS unavailable service reports unknown, not locked")

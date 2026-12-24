@@ -4,6 +4,20 @@
 
 [终端启动脚本](remind.sh)在交互式 Bash 和 Zsh 中检查锁定状态。[提醒服务](keyring-reminder.service)在程序请求解锁时向发起请求的终端发送提示。同一终端的两种提醒共享 60 秒冷却时间。其他终端独立计时。
 
+## 命令
+
+| 命令 | 行为 |
+| --- | --- |
+| `unlock` | 解锁当前 login 集合，必要时安全地读取密码。 |
+| `unlock --status` | 只读查询当前 login 集合是否锁定。 |
+| `unlock --lock` | 锁定现有 login 集合，已锁定时保持不变。 |
+| `unlock -h` / `unlock --help` | 显示帮助。 |
+
+状态查询成功时返回 0，无论当前是否锁定；查询失败返回 1。
+锁定使用 Secret Service 标准 Lock 接口，确认实际状态后才返回成功。
+两者不创建加密会话、不自动启动密钥环服务、不请求密码；
+若服务要求交互提示，锁定命令返回错误，不会弹窗。
+
 ## 构建和安装
 
 需要 Linux、Rust 2024 工具链（本机使用 Rust 1.95）、C 链接器、pkg-config 和 GLib/GIO 开发文件。运行时需要 `libsecret-1.so.0`、GNOME Keyring、用户会话 D-Bus、systemd 用户服务、`systemd-ask-password`、`busctl` 和 `timeout`。密钥环服务程序的路径须为 `/usr/bin/gnome-keyring-daemon`，并且已有 `login` 集合。
@@ -69,5 +83,6 @@ cargo build --locked --release --bins
 
 覆盖启动与访问提醒共用冷却时间、Unlock 与 Prompt 请求分别触发、
 不同 PTY 会话的独立计时、已解锁静默、无控制终端请求忽略和服务不可用提示。
+同时验证只读状态、锁定幂等、拒绝交互提示及服务异常。
 实际密码解锁、真实 GNOME Keyring 版本兼容性及用户会话的 systemd 服务
 仍需在目标 Linux 上单独验收；隔离测试不会尝试这些操作。

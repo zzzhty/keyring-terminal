@@ -19,6 +19,8 @@ fn help_is_successful_without_a_terminal_or_session_bus() {
         assert!(help.contains("unlock"));
         assert!(help.contains("-h, --help"));
         assert!(help.contains("GNOME login"));
+        assert!(help.contains("--status"));
+        assert!(help.contains("--lock"));
     }
 }
 
@@ -33,5 +35,15 @@ fn unsupported_arguments_fail_before_connecting() {
                 .unwrap()
                 .contains("unlock --help")
         );
+    }
+}
+
+#[test]
+fn status_and_lock_fail_without_a_session_bus() {
+    for flag in ["--status", "--lock"] {
+        let output = invoke(&[flag]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().contains("D-Bus"));
     }
 }
