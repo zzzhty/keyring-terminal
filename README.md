@@ -54,3 +54,20 @@ busctl --user get-property org.freedesktop.secrets \
 - [监听器](src/bin/keyring-reminder.rs)需要用户总线允许 `BecomeMonitor`。它只订阅 Secret Service 的 `Unlock` 和 `Prompt` 调用，按消息头定位进程，并另行查询锁定状态。它不读取凭据内容。
 - 监听器仅向能够确认归属的用户伪终端发送消息。没有控制终端、退出过快或无法检查进程归属的程序可能收不到提醒。去重记录保存在 `$XDG_RUNTIME_DIR/keyring-reminder/` 中，包含会话编号和单调时钟时间。
 - 要单独关闭访问时提醒，运行 `systemctl --user disable --now keyring-reminder.service`。终端启动检查和手动解锁仍可使用。
+
+## 提醒链路的隔离验收
+
+Linux CI 使用独立 D-Bus 总线、合成的 Secret Service 和真实 PTY 验证提醒，
+不会访问真实密钥环、读取密码或修改当前用户的终端配置。
+本地复测需要系统 Python 的 PyGObject（Debian/Ubuntu: `python3-gi`）和
+`dbus-daemon`，以及上述 Rust 构建依赖：
+
+```bash
+cargo build --locked --release --bins
+/usr/bin/python3 tests/reminder_e2e.py
+```
+
+覆盖启动与访问提醒共用冷却时间、Unlock 与 Prompt 请求分别触发、
+不同 PTY 会话的独立计时、已解锁静默、无控制终端请求忽略和服务不可用提示。
+实际密码解锁、真实 GNOME Keyring 版本兼容性及用户会话的 systemd 服务
+仍需在目标 Linux 上单独验收；隔离测试不会尝试这些操作。
