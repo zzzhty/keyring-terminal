@@ -77,9 +77,6 @@ fn encrypted_password(service: &gio::DBusProxy) -> Result<Variant, &'static str>
 }
 
 fn run() -> Result<(), &'static str> {
-    if std::env::args_os().len() != 1 {
-        return Err("请直接运行 unlock，按提示输入密码。");
-    }
     // Refuse core dumps before asking for any input.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err("不能禁用进程转储。");
@@ -162,8 +159,108 @@ fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+// Standard Secret Service operations do not require opening an encrypted
+// session. Resolve the existing owner and pin every call to that connection.
+fn status_or_lock(lock: bool) -> Result<(), &'static str> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .map_err(|_| "无法连接用户 D-Bus。")?;
+    let call = |dest: &str, path: &str, iface: &str, method: &str, params: Variant| {
+        bus.call_sync(
+            Some(dest),
+            path,
+            iface,
+            method,
+            Some(&params),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            6000,
+            gio::Cancellable::NONE,
+        )
+    };
+    let owner = || {
+        call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetNameOwner",
+            (SERVICE,).to_variant(),
+        )
+        .ok()
+        .and_then(|v| v.get::<(String,)>())
+        .map(|(name,)| name)
+        .ok_or("密钥环服务不可用。")
+    };
+    let existing = owner()?;
+    let locked = || {
+        call(
+            &existing,
+            LOGIN,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            ("org.freedesktop.Secret.Collection", "Locked").to_variant(),
+        )
+        .ok()
+        .and_then(|v| v.get::<(Variant,)>())
+        .and_then(|(v,)| v.get::<bool>())
+        .ok_or("无法读取 login 密钥环状态。")
+    };
+    let mut state = locked()?;
+    if lock && !state {
+        let login = ObjectPath::try_from(LOGIN).unwrap();
+        let result = call(
+            &existing,
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+            "Lock",
+            (vec![login],).to_variant(),
+        )
+        .map_err(|_| "锁定请求失败。")?;
+        let (_, prompt) = result
+            .get::<(Vec<ObjectPath>, ObjectPath)>()
+            .ok_or("无效的锁定响应。")?;
+        if prompt.as_str() != "/" {
+            return Err("锁定需要交互提示，未自动确认。");
+        }
+        state = locked()?;
+        if !state {
+            return Err("未能确认 login 密钥环已锁定。");
+        }
+    }
+    if owner()? != existing {
+        return Err("密钥环服务已变化，无法确认状态。");
+    }
+    println!(
+        "{}",
+        if state {
+            "login 密钥环已锁定。"
+        } else {
+            "login 密钥环已解锁。"
+        }
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match args.as_slice() {
+        [] => run(),
+        [arg] if arg == "--status" => status_or_lock(false),
+        [arg] if arg == "--lock" => status_or_lock(true),
+        [arg] if arg == "-h" || arg == "--help" => {
+            println!("解锁当前用户的 GNOME login 密钥环。");
+            println!();
+            println!("用法: unlock [选项]");
+            println!();
+            println!("  -h, --help  显示此帮助并退出");
+            println!("  --status    只读查询 login 密钥环状态");
+            println!("  --lock      锁定现有 login 密钥环");
+            println!();
+            println!("直接运行 unlock，按提示输入密码（不回显）；已解锁时仅确认状态。");
+            return ExitCode::SUCCESS;
+        }
+        _ => Err("不支持的参数。使用 unlock --help 查看用法。"),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("unlock: {msg}");
